@@ -842,8 +842,9 @@ Open an issue with logs from `WithVerboseConnectionLogs()` + `WithFFmpegStderrLo
 ## See also
 
 - [pion/webrtc](https://github.com/pion/webrtc) — pure-Go WebRTC stack (the layer underneath).
-- [amarnathcjd/gogram](https://github.com/amarnathcjd/gogram) — pure-Go MTProto client used in the example.
+- [xAmarnath/gogram](https://github.com/xAmarnath/gogram) — pure-Go MTProto client used in the example.
 - [pytgcalls/ntgcalls](https://github.com/pytgcalls/ntgcalls) — the C++ library this is an alternative to.
+- [YukinoMusicBot](https://telegram.me/YukinoMusicBot) — the telegram bot made using this lib.
 
 ## License
 
