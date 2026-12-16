@@ -22,8 +22,8 @@ github.com/pion/transport/v5 v5.1.7 h1:cE0CkAEx6jEco/XExkh5Ghv6y0YPoGIKlORQrpktk
 github.com/pion/transport/v5 v5.1.7/go.mod h1:Qxw6fCEjFWQkRDZOhS4Vf+neJBcihauvA3uyEa1J1F0=
 github.com/pion/turn/v5 v5.1.4 h1:8/PKMwSHxy5QvgolkzD5sggFk9NysJd9kJLKvhxYyyU=
 github.com/pion/turn/v5 v5.1.4/go.mod h1:T3JEHSNSKOIqZbgWx8hw1ZEW6qFMdjOEbw5wfPDcxtc=
-github.com/pion/webrtc/v4 v4.2.29 h1:uL1F7paed+teOlkBKaO2GO3H70paTa22FeJLy5iOG74=
-github.com/pion/webrtc/v4 v4.2.29/go.mod h1:MP1ZQZocg9mRkfbmpQi8hxjehjWgTHgmO1w+mMSQwDM=
+github.com/pion/webrtc/v4 v4.2.30 h1:qQPRWJRy2H7YBrV8x8UdVmW8jmITvUrgIrjknKfUG1M=
+github.com/pion/webrtc/v4 v4.2.30/go.mod h1:HTJGRvhPPfQTSeDQ6sDepMBrouATgNNbX9GG27NmTm8=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/wlynxg/anet v0.0.5 h1:J3VJGi1gvo0JwZ/P1/Yc/8p63SoW98B5dHkYDmpgvvU=
