@@ -51,11 +51,11 @@ const (
 type Track struct {
 	packetizer  rtp.Packetizer
 	writeStream atomic.Pointer[writerSlot]
+	extBuf      [3]rtp.Extension // backing array for every packet's Extensions
 	midBuf      []byte
 	audioHdr    rtp.Header
-	extBuf      [3]rtp.Extension // backing array for every packet's Extensions
-	writeMu     sync.Mutex
 	kind        Kind
+	writeMu     sync.Mutex
 	audioTS     uint32
 	ssrc        uint32
 	clockRate   uint32
