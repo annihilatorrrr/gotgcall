@@ -49,7 +49,7 @@ import (
 
 	"github.com/annihilatorrrr/gotgcall"
 
-	"github.com/amarnathcjd/gogram/telegram"
+	"github.com/xAmarnath/gogram/telegram"
 )
 
 func main() {
