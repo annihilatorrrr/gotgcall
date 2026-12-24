@@ -189,7 +189,7 @@ func audioFFArgs(input []string, o EncodeOptions) []string {
 		// opusFrameReader splits multi-packet pages by lacing value and times
 		// each packet from its TOC byte, so 100 ms pages cut pipe writes and
 		// Ogg page overhead ~5x vs 20 ms pages with no extra steady-state RAM.
-		"-page_duration", "100000",
+		"-page_duration", strconv.Itoa(models.OpusFrameDurationMs*1000),
 		"-application", "audio",
 		"-mapping_family", "0",
 		"-ar", strconv.Itoa(models.OpusSampleRate),
