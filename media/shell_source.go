@@ -100,7 +100,7 @@ func ensureFFmpegFlags(args []string, track Track) []string {
 			// opusFrameReader splits multi-packet pages by lacing value and times
 			// each packet from its TOC byte, so 100 ms pages cut pipe writes and
 			// Ogg page overhead ~5x vs 20 ms pages with no extra steady-state RAM.
-			outputInject = append(outputInject, "-page_duration", "100000")
+			outputInject = append(outputInject, "-page_duration", "20000")
 		}
 		if enc && !has["-mapping_family"] {
 			outputInject = append(outputInject, "-mapping_family", "0")
