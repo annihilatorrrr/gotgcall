@@ -66,8 +66,10 @@ type Stack struct {
 	ufrag string
 	pwd   string
 
-	// reusable per-packet encryption buffer; resized as needed and
+	// reusable per-packet marshal + encryption buffers; allocated in
+	// Connect, capped at maxReusableRTPBuf / maxReusableEncBuf, and
 	// shared between audio + video writes under srtpWriteMu.
+	plainBuf   []byte
 	encryptBuf []byte
 
 	onStateChangeMu sync.RWMutex
@@ -116,9 +118,7 @@ func NewStack(opts Options) (*Stack, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-
 	var agentOpts []ice.AgentOption
-
 	if len(opts.NetworkTypes) > 0 {
 		agentOpts = append(agentOpts, ice.WithNetworkTypes(opts.NetworkTypes))
 	} else {
@@ -147,7 +147,6 @@ func NewStack(opts Options) (*Stack, error) {
 		ice.WithFailedTimeout(30*time.Second),
 		ice.WithKeepaliveInterval(2*time.Second),
 	)
-
 	agent, err := ice.NewAgentWithOptions(agentOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("native: new agent: %w", err)
@@ -161,27 +160,23 @@ func NewStack(opts Options) (*Stack, error) {
 		_ = agent.Close()
 		return nil, fmt.Errorf("native: get local creds: %w", err)
 	}
-
 	audioTrack := NewTrack(KindAudio, opts.AudioSSRC)
 	var videoTrack *Track
 	if opts.VideoSSRC != 0 {
 		videoTrack = NewTrack(KindVideo, opts.VideoSSRC)
 	}
-
 	s := &Stack{
-		log:        log.With(slog.String("comp", "native")),
-		cert:       opts.Cert,
-		ufrag:      ufrag,
-		pwd:        pwd,
-		audioSSRC:  opts.AudioSSRC,
-		videoSSRC:  opts.VideoSSRC,
-		audio:      audioTrack,
-		video:      videoTrack,
-		agent:      agent,
-		encryptBuf: make([]byte, 0, 1500),
+		log:       log.With(slog.String("comp", "native")),
+		cert:      opts.Cert,
+		ufrag:     ufrag,
+		pwd:       pwd,
+		audioSSRC: opts.AudioSSRC,
+		videoSSRC: opts.VideoSSRC,
+		audio:     audioTrack,
+		video:     videoTrack,
+		agent:     agent,
 	}
 	s.state.Store(int32(models.Connecting))
-
 	if err = agent.OnConnectionStateChange(s.onAgentState); err != nil {
 		_ = agent.Close()
 		return nil, fmt.Errorf("native: hook agent state: %w", err)
@@ -246,7 +241,6 @@ func (s *Stack) Connect(ctx context.Context, remoteJSON string) error {
 		}
 		return fmt.Errorf("%w: %w", models.ErrInvalidParams, err)
 	}
-
 	for i, c := range rp.candidates {
 		cand, addErr := buildICECandidate(c)
 		if addErr != nil {
@@ -257,7 +251,6 @@ func (s *Stack) Connect(ctx context.Context, remoteJSON string) error {
 			s.log.Warn("AddRemoteCandidate failed", slog.Int("i", i), slog.Any("err", addErr))
 		}
 	}
-
 	// Brief pause before Accept: Telegram's SFU sometimes hasn't registered
 	// our ufrag/pwd by the time JoinGroupCall returns. Without this gap,
 	// pion's first STUN bindings get auth-fail responses, the SFU's later
@@ -271,7 +264,6 @@ func (s *Stack) Connect(ctx context.Context, remoteJSON string) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-
 	// Accept = ICE-CONTROLLED. Pion sends checks outbound from our host
 	// candidates; Telegram learns our post-NAT source peer-reflexively
 	// and nominates the pair. Blocks until Connected (or failure).
@@ -288,7 +280,6 @@ func (s *Stack) Connect(ctx context.Context, remoteJSON string) error {
 	// channel without sync.Once, panicking on the second close. The
 	// wrapper collapses all paths to a single underlying close.
 	s.iceOnce = &onceCloseConn{Conn: iceConn}
-
 	// DTLS handshake. We are the SERVER (setup=passive in the JoinGroupCall
 	// payload). Telegram's SFU is DTLS-active and sends ClientHello.
 	packetConn := dtlsnet.PacketConnFromConn(s.iceOnce)
@@ -310,20 +301,21 @@ func (s *Stack) Connect(ctx context.Context, remoteJSON string) error {
 		return fmt.Errorf("%w: dtls server: %v", models.ErrConnectionFailed, err)
 	}
 	s.dtlsConn = dtlsConn
-
 	hsCtx, hsCancel := context.WithTimeout(ctx, 10*time.Second)
 	if err = dtlsConn.HandshakeContext(hsCtx); err != nil {
 		hsCancel()
 		return fmt.Errorf("%w: dtls handshake: %v", models.ErrConnectionFailed, err)
 	}
 	hsCancel()
-
 	srtpCtx, _, err := deriveSRTPContext(dtlsConn)
 	if err != nil {
 		return fmt.Errorf("%w: srtp keys: %v", models.ErrConnectionFailed, err)
 	}
 	s.srtpCtx = srtpCtx
-
+	// Allocate per-call SRTP scratch buffers lazily so pending/failed calls
+	// pay zero bytes. 1520 covers Ethernet MTU + 16-byte GCM auth tag.
+	s.plainBuf = make([]byte, 0, 1500)
+	s.encryptBuf = make([]byte, 0, 1520)
 	// Wire the SRTP write path into both tracks. We pass a shim that
 	// adapts pion/srtp's Context (encrypt-only) to the WriteStreamSRTP
 	// interface our Tracks expect.
@@ -338,7 +330,6 @@ func (s *Stack) Connect(ctx context.Context, remoteJSON string) error {
 	// send-only). Cheap — one Read loop on a hot socket.
 	s.drainCtx, s.drainCancel = context.WithCancel(context.Background())
 	go s.drainInbound()
-
 	s.transitionTo(models.Connected)
 	return nil
 }
@@ -457,7 +448,7 @@ func (s *Stack) drainInbound() {
 		if s.iceConn == nil {
 			return
 		}
-		if err := s.iceConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		if err := s.iceConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 			return
 		}
 		_, err := s.iceConn.Read(buf)
@@ -514,10 +505,24 @@ func (s *Stack) transitionTo(next models.ConnState) {
 // srtpWriter adapts the encrypt-only srtp.Context to the
 // srtp.WriteStreamSRTP interface our Tracks consume. The session-level
 // type pulls in a read loop + goroutine we have no use for; this shim
-// stays synchronous and shares the encryptBuf scratch across packets.
+// stays synchronous and shares the plainBuf/encryptBuf scratch across packets.
 type srtpWriter struct {
 	stack *Stack
 }
+
+const (
+	// Caps per-call retained scratch buffers so a rare oversized packet
+	// cannot pin large memory for the life of the call.
+	maxReusableRTPBuf = 1600
+	maxReusableEncBuf = maxReusableRTPBuf + 16
+	// Max IPv4 UDP payload (65507) minus AEAD_AES_128_GCM auth tag (16).
+	maxUDPPayload = 65507 - 16
+)
+
+var (
+	errSRTPNotReady = errors.New("srtp not ready")
+	errRTPTooLarge  = errors.New("rtp packet exceeds UDP payload limit")
+)
 
 // WriteRTP marshals a single RTP packet, encrypts it via the SRTP
 // context, and writes the ciphertext to the underlying ICE conn.
@@ -529,23 +534,58 @@ type srtpWriter struct {
 func (w *srtpWriter) WriteRTP(header *rtp.Header, payload []byte) (int, error) {
 	s := w.stack
 	if s.iceConn == nil || s.srtpCtx == nil {
-		return 0, fmt.Errorf("srtp not ready")
+		return 0, errSRTPNotReady
 	}
-
-	pkt := &rtp.Packet{Header: *header, Payload: payload}
-	plaintext, err := pkt.Marshal()
-	if err != nil {
-		return 0, err
+	pkt := rtp.Packet{Header: *header, Payload: payload}
+	size := pkt.MarshalSize()
+	if size <= 0 || size > maxUDPPayload {
+		return 0, errRTPTooLarge
 	}
-
+	// Rare oversized packet path: temporary buffers so s.plainBuf and
+	// s.encryptBuf stay bounded in RAM.
+	if size > maxReusableRTPBuf {
+		plain := make([]byte, size)
+		n, err := pkt.MarshalTo(plain)
+		if err != nil {
+			return 0, err
+		}
+		enc := make([]byte, 0, n+16)
+		s.srtpWriteMu.Lock()
+		cipher, err := s.srtpCtx.EncryptRTP(enc, plain[:n], header)
+		if err != nil {
+			s.srtpWriteMu.Unlock()
+			return 0, err
+		}
+		n, err = s.iceConn.Write(cipher)
+		s.srtpWriteMu.Unlock()
+		return n, err
+	}
 	s.srtpWriteMu.Lock()
-	cipher, err := s.srtpCtx.EncryptRTP(s.encryptBuf[:0], plaintext, header)
+	if cap(s.plainBuf) < size {
+		s.plainBuf = make([]byte, size)
+	}
+	plain := s.plainBuf[:size]
+	if header.Padding {
+		// Prevent stale bytes from a previous packet leaking into RTP padding.
+		clear(plain)
+	}
+	n, err := pkt.MarshalTo(plain)
 	if err != nil {
 		s.srtpWriteMu.Unlock()
 		return 0, err
 	}
-	s.encryptBuf = cipher
-	n, err := s.iceConn.Write(cipher)
+	if need := n + 16; cap(s.encryptBuf) < need {
+		s.encryptBuf = make([]byte, 0, need)
+	}
+	cipher, err := s.srtpCtx.EncryptRTP(s.encryptBuf[:0], plain[:n], header)
+	if err != nil {
+		s.srtpWriteMu.Unlock()
+		return 0, err
+	}
+	if cap(cipher) <= maxReusableEncBuf {
+		s.encryptBuf = cipher
+	}
+	n, err = s.iceConn.Write(cipher)
 	s.srtpWriteMu.Unlock()
 	return n, err
 }

@@ -14,7 +14,7 @@ import (
 
 // Writer consumes encoded samples. Implemented by pion's TrackLocalStaticSample
 // and by test fakes. Sample.Data is only valid until the reader's next
-// Next call: a Writer that keeps it past WriteSample must copy it.
+// call: a Writer that keeps it past WriteSample must copy it.
 type Writer interface {
 	WriteSample(s media.Sample) error
 }
@@ -132,18 +132,48 @@ func (s *Streamer) run() {
 	s.log.Debug("streamer: run start")
 
 	// One timer for the entire loop — Reset each iteration. Go 1.23+
-	// semantics: Reset cancels any pending fire and clears the channel,
-	// so no manual drain or initial Stop is needed.
+	// semantics: Stop/Reset cancel any pending fire and clear the channel,
+	// so no manual drain is needed. Stop immediately so paused/early-exit
+	// calls never fire a spurious tick.
 	t := time.NewTimer(0)
+	t.Stop()
 	defer t.Stop()
 
-	next := time.Now()
-	stallTimer := time.AfterFunc(time.Hour, func() {
-		s.log.Warn("streamer: source read stalled, force-closing")
-		_ = s.src.Close()
+	// Periodic monotonic watchdog (checks every 10 s instead of Reset/Stop
+	// on every 20 ms frame). Detects stalled reads in 30-40 s with zero
+	// extra goroutines and immunity to wall-clock/NTP jumps.
+	origin := time.Now()
+	var (
+		readStart atomic.Int64 // monotonic ns since origin + 1; 0 = idle
+		stallMu   sync.Mutex
+		exited    bool
+		stallT    *time.Timer
+	)
+	stallMu.Lock()
+	stallT = time.AfterFunc(stallTimeout/3, func() {
+		stallMu.Lock()
+		defer stallMu.Unlock()
+		if exited {
+			return
+		}
+		if start := readStart.Load(); start != 0 {
+			elapsed := max(int64(time.Since(origin)), 0) + 1
+			if elapsed >= start && time.Duration(elapsed-start) >= stallTimeout {
+				s.log.Warn("streamer: source read stalled, force-closing")
+				_ = s.src.Close()
+				return
+			}
+		}
+		stallT.Reset(stallTimeout / 3)
 	})
-	stallTimer.Stop()
-	defer stallTimer.Stop()
+	stallMu.Unlock()
+	defer func() {
+		stallMu.Lock()
+		exited = true
+		stallT.Stop()
+		stallMu.Unlock()
+	}()
+	next := origin
 	for {
 		if err := s.ctx.Err(); err != nil {
 			s.fireEnd(err)
@@ -159,9 +189,9 @@ func (s *Streamer) run() {
 		if waited {
 			next = time.Now()
 		}
-		stallTimer.Reset(stallTimeout)
+		readStart.Store(max(int64(time.Since(origin)), 0) + 1)
 		sample, err := s.src.Next(s.ctx)
-		stallTimer.Stop()
+		readStart.Store(0)
 		if err != nil {
 			s.log.Debug("streamer: src.Next err", slog.Any("err", err), slog.Uint64("nsSent", s.nsSent.Load()))
 			s.fireEnd(err)
@@ -175,7 +205,6 @@ func (s *Streamer) run() {
 			}
 		}
 		s.nsSent.Add(uint64(sample.Duration))
-
 		next = next.Add(sample.Duration)
 		wait := time.Until(next)
 		if wait <= 0 {

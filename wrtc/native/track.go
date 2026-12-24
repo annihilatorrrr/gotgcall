@@ -1,6 +1,8 @@
 package native
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,27 +40,29 @@ const (
 //     atomic.Pointer so the hot path reads it lock-free.
 //   - writeMu covers packetise + write within a single Track, so the
 //     streamer goroutine and the keepalive goroutine (GeneratePadding)
-//     never mutate the packetizer's sequence/timestamp state or
-//     absSendBuf / extBuf concurrently, and padding never lands between
-//     the packets of one frame (SetExtension stores the slice by
-//     reference; pion/rtp marshals it during the subsequent SRTP write,
-//     so both are in-flight until WriteRTP returns).
+//     never mutate sequence/timestamp/firstAudio state, audioHdr, the
+//     video packetizer, or absSendArr / extBuf concurrently, and padding
+//     never lands between the packets of one frame (SetExtension stores
+//     the slice by reference; pion/rtp marshals it during the subsequent
+//     SRTP write, so both are in-flight until WriteRTP returns).
 //   - The mutex is per-Track. Audio and video Tracks have independent
 //     mutexes; the shared SRTP context further down still serializes
 //     encryption across both via Stack.srtpWriteMu.
 type Track struct {
 	packetizer  rtp.Packetizer
 	writeStream atomic.Pointer[writerSlot]
-	mid         string
-	absSendBuf  []byte
 	midBuf      []byte
+	audioHdr    rtp.Header
 	extBuf      [3]rtp.Extension // backing array for every packet's Extensions
 	writeMu     sync.Mutex
 	kind        Kind
+	audioTS     uint32
 	ssrc        uint32
 	clockRate   uint32
-	firstAudio  atomic.Bool
+	audioSeq    uint16
+	absSendArr  [3]byte
 	pt          uint8
+	firstAudio  bool
 }
 
 // writerSlot wraps the RTPWriter interface so it can sit inside an
@@ -70,28 +74,28 @@ type writerSlot struct{ w RTPWriter }
 // session is up.
 func NewTrack(kind Kind, ssrc uint32) *Track {
 	t := &Track{
-		kind:       kind,
-		ssrc:       ssrc,
-		absSendBuf: make([]byte, 3),
+		kind: kind,
+		ssrc: ssrc,
 	}
 	switch kind {
 	case KindAudio:
 		t.pt = 111
 		t.clockRate = 48000
-		t.mid = "0"
-		t.packetizer = rtp.NewPacketizerWithOptions(
-			1200,
-			&codecs.OpusPayloader{},
-			rtp.NewRandomSequencer(),
-			t.clockRate,
-			rtp.WithSSRC(ssrc),
-			rtp.WithPayloadType(t.pt),
-		)
-		t.firstAudio.Store(true)
+		t.midBuf = audioMidBuf
+		var rbuf [6]byte
+		_, _ = rand.Read(rbuf[:])
+		t.audioSeq = binary.BigEndian.Uint16(rbuf[0:2])
+		t.audioTS = binary.BigEndian.Uint32(rbuf[2:6])
+		t.audioHdr = rtp.Header{
+			Version:     2,
+			PayloadType: t.pt,
+			SSRC:        ssrc,
+		}
+		t.firstAudio = true
 	case KindVideo:
 		t.pt = 100
 		t.clockRate = 90000
-		t.mid = "1"
+		t.midBuf = videoMidBuf
 		t.packetizer = rtp.NewPacketizerWithOptions(
 			1200,
 			&codecs.VP8Payloader{EnablePictureID: true},
@@ -101,7 +105,6 @@ func NewTrack(kind Kind, ssrc uint32) *Track {
 			rtp.WithPayloadType(t.pt),
 		)
 	}
-	t.midBuf = []byte(t.mid)
 	return t
 }
 
@@ -122,6 +125,14 @@ func (t *Track) WriteSample(s media.Sample) error {
 	// Round to nearest: VP8's time.Second/fps frames (33333333 ns) are
 	// 3000 ticks, not 2999; Opus frame lengths stay exact.
 	samples := uint32((s.Duration*time.Duration(t.clockRate) + time.Second/2) / time.Second)
+	if t.kind == KindAudio {
+		if len(s.Data) == 0 {
+			return nil
+		}
+		t.writeMu.Lock()
+		defer t.writeMu.Unlock()
+		return t.writeAudioLocked(s.Data, samples)
+	}
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
 	return t.writePacketsLocked(t.packetizer.Packetize(s.Data, samples))
@@ -133,7 +144,30 @@ func (t *Track) WriteSample(s media.Sample) error {
 func (t *Track) GeneratePadding(count uint32) error {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
+	if t.packetizer == nil {
+		return nil
+	}
 	return t.writePacketsLocked(t.packetizer.GeneratePadding(count))
+}
+
+// writeAudioLocked sends one Opus packet without going through pion's
+// Packetizer (RFC 7587 maps one Opus frame directly to one RTP packet),
+// avoiding per-frame slice/struct allocations.
+func (t *Track) writeAudioLocked(payload []byte, samples uint32) error {
+	slot := t.writeStream.Load()
+	if slot == nil {
+		return nil
+	}
+	h := &t.audioHdr
+	h.SequenceNumber = t.audioSeq
+	h.Timestamp = t.audioTS
+	t.audioSeq++
+	t.audioTS += samples
+
+	t.fillAbsSendTime()
+	t.stampExtensions(h, true)
+	_, err := slot.w.WriteRTP(h, payload)
+	return err
 }
 
 func (t *Track) writePacketsLocked(pkts []*rtp.Packet) error {
@@ -146,17 +180,12 @@ func (t *Track) writePacketsLocked(pkts []*rtp.Packet) error {
 	}
 	ws := slot.w
 
-	// Compute abs-send-time once per call: every packet from
-	// a single sample shares the same send instant within the resolution
-	// we care about. Reusing one 3-byte buffer across packets within the
-	// mutex avoids per-packet heap traffic; pion/rtp marshals the slice
-	// into the wire header during WriteRTP (still inside this lock), so
-	// reuse is safe against concurrent writers on the SAME Track.
-	now := time.Now()
-	abs := (uint64(now.Unix())<<18 | uint64(now.Nanosecond())*uint64(1<<18)/uint64(1e9)) & 0x00FFFFFF
-	t.absSendBuf[0] = byte(abs >> 16)
-	t.absSendBuf[1] = byte(abs >> 8)
-	t.absSendBuf[2] = byte(abs)
+	// Compute abs-send-time once per call: every packet from a single
+	// sample shares the same send instant within the resolution we care
+	// about. Reusing one 3-byte array inside writeMu avoids per-packet
+	// heap traffic; pion/rtp marshals the slice into the wire header
+	// during WriteRTP (still inside this lock), so reuse is safe.
+	t.fillAbsSendTime()
 
 	for i, pkt := range pkts {
 		t.stampExtensions(&pkt.Header, i == 0)
@@ -165,6 +194,14 @@ func (t *Track) writePacketsLocked(pkts []*rtp.Packet) error {
 		}
 	}
 	return nil
+}
+
+func (t *Track) fillAbsSendTime() {
+	now := time.Now()
+	abs := (uint64(now.Unix())<<18 | uint64(now.Nanosecond())*uint64(1<<18)/uint64(1e9)) & 0x00FFFFFF
+	t.absSendArr[0] = byte(abs >> 16)
+	t.absSendArr[1] = byte(abs >> 8)
+	t.absSendArr[2] = byte(abs)
 }
 
 // stampExtensions writes the per-packet RTP header extensions Telegram
@@ -180,11 +217,12 @@ func (t *Track) stampExtensions(h *rtp.Header, firstOfFrame bool) {
 		// audio-level: voice-activity bit (0x80) | level in -dBov (20).
 		_ = h.SetExtension(ExtAudioLevelID, audioLevelConstBuf)
 	}
-	_ = h.SetExtension(ExtAbsSendTimeID, t.absSendBuf)
+	_ = h.SetExtension(ExtAbsSendTimeID, t.absSendArr[:])
 	_ = h.SetExtension(ExtSdesMidID, t.midBuf)
 
 	if t.kind == KindAudio {
-		if firstOfFrame && t.firstAudio.CompareAndSwap(true, false) {
+		if firstOfFrame && t.firstAudio {
+			t.firstAudio = false
 			h.Marker = true
 		} else {
 			h.Marker = false
@@ -192,7 +230,11 @@ func (t *Track) stampExtensions(h *rtp.Header, firstOfFrame bool) {
 	}
 }
 
-// audioLevelConstBuf is the constant ssrc-audio-level payload:
-// voice-activity bit (0x80) | level in -dBov (fixed at -20 dBov).
-// Shared across all tracks — it never mutates.
-var audioLevelConstBuf = []byte{0x80 | 20}
+var (
+	// audioLevelConstBuf is the constant ssrc-audio-level payload:
+	// voice-activity bit (0x80) | level in -dBov (fixed at -20 dBov).
+	// Shared across all tracks — it never mutates.
+	audioLevelConstBuf = []byte{0x80 | 20}
+	audioMidBuf        = []byte{'0'}
+	videoMidBuf        = []byte{'1'}
+)

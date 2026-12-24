@@ -2,9 +2,11 @@ package media
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	stdio "io"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -17,11 +19,13 @@ import (
 var ErrNotSeekable = errors.New("media: source is not seekable")
 
 // transcodeSource runs one or two ffmpeg processes to produce ogg/Opus and
-// ivf/VP8 streams from a file or URL input.
+// ivf/VP8 streams from a file or URL input. Local family-0 Ogg-Opus files
+// bypass ffmpeg when opened from the start with matching channel options.
 type transcodeSource struct {
 	path      string   // plain file or URL; set => seekable
 	inputArgs []string // ffmpeg args up through "-i <something>"
 	opt       EncodeOptions
+	isURL     bool // prevents FromURL from ever probing the local filesystem
 }
 
 func (s *transcodeSource) Tracks() Track { return s.opt.withDefaults().Tracks }
@@ -40,22 +44,28 @@ func (s *transcodeSource) InputArgs() []string       { return s.inputArgs }
 func (s *transcodeSource) EncodeOpts() EncodeOptions { return s.opt.withDefaults() }
 
 func (s *transcodeSource) Open(ctx context.Context) (*Streams, error) {
-	return s.open(ctx, s.inputArgs)
+	return s.open(ctx, s.inputArgs, !s.isURL)
 }
 
 func (s *transcodeSource) OpenAt(ctx context.Context, offset time.Duration) (*Streams, error) {
 	if s.path == "" {
 		return nil, ErrNotSeekable
 	}
+	if offset <= 0 {
+		return s.Open(ctx)
+	}
 	args := append(
 		[]string{"-ss", strconv.FormatFloat(offset.Seconds(), 'f', 3, 64)},
 		ffmpegInputPrefix(s.path)...,
 	)
 	args = append(args, "-i", s.path)
-	return s.open(ctx, args)
+	return s.open(ctx, args, false)
 }
 
-func (s *transcodeSource) open(ctx context.Context, input []string) (*Streams, error) {
+func (s *transcodeSource) open(ctx context.Context, input []string, allowDirect bool) (*Streams, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	o := s.opt.withDefaults()
 	var closers []stdio.Closer
 	closeAll := func() error {
@@ -77,12 +87,22 @@ func (s *transcodeSource) open(ctx context.Context, input []string) (*Streams, e
 	}
 	st := &Streams{close: closeAll}
 	if o.Tracks.Has(TrackAudio) {
-		r, err := start(audioFFArgs(input, o))
-		if err != nil {
-			_ = closeAll()
-			return nil, fmt.Errorf("%w: audio ffmpeg: %v", models.ErrFFmpegSpawn, err)
+		// Bypass ffmpeg for local mono/stereo Ogg-Opus files (zero subprocess,
+		// zero pipe, zero decode/re-encode).
+		if allowDirect {
+			if f, ok := probeDirectOggOpus(s.path, s.opt); ok {
+				closers = append(closers, f)
+				st.Audio = f
+			}
 		}
-		st.Audio = r
+		if st.Audio == nil {
+			r, err := start(audioFFArgs(input, o))
+			if err != nil {
+				_ = closeAll()
+				return nil, fmt.Errorf("%w: audio ffmpeg: %v", models.ErrFFmpegSpawn, err)
+			}
+			st.Audio = r
+		}
 	}
 	if o.Tracks.Has(TrackVideo) {
 		r, err := start(videoFFArgs(input, o))
@@ -95,9 +115,57 @@ func (s *transcodeSource) open(ctx context.Context, input []string) (*Streams, e
 	return st, nil
 }
 
+func isRemoteOrUNC(path string) bool {
+	return path == "" || strings.Contains(path, "://") || strings.HasPrefix(path, `\\`)
+}
+
+func probeDirectOggOpus(path string, opt EncodeOptions) (*os.File, bool) {
+	if isRemoteOrUNC(path) {
+		return nil, false
+	}
+	f, ok := openRegularFile(path)
+	if !ok {
+		return nil, false
+	}
+	// Page 1 (27 header + 1 seg + 19 OpusHead = 47) + page 2 header (27) = 74 bytes.
+	var buf [74]byte
+	if _, err := stdio.ReadFull(f, buf[:]); err != nil {
+		_ = f.Close()
+		return nil, false
+	}
+	if buf[26] != 1 || buf[27] != 19 {
+		_ = f.Close()
+		return nil, false
+	}
+	serial, channels, err := validateOpusHead(buf[:27], buf[27:28], buf[28:47])
+	if err != nil {
+		_ = f.Close()
+		return nil, false
+	}
+	// Reject multiplexed Ogg (e.g. Skeleton/video) and broken continuation flags
+	// by requiring page 2 to be a non-BOS, non-continuation page of the same stream.
+	p2 := buf[47:74]
+	if string(p2[:4]) != "OggS" || p2[4] != 0 || p2[5]&0x03 != 0 || binary.LittleEndian.Uint32(p2[14:18]) != serial {
+		_ = f.Close()
+		return nil, false
+	}
+	// Honor explicit mono/stereo conversion requests via ffmpeg.
+	// AudioBitrateKbps is intentionally passed through as-is (like -c:a copy).
+	if opt.AudioChannels != 0 && opt.AudioChannels != int(channels) {
+		_ = f.Close()
+		return nil, false
+	}
+	if _, err = f.Seek(0, stdio.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, false
+	}
+	return f, true
+}
+
 func audioFFArgs(input []string, o EncodeOptions) []string {
 	args := []string{
 		"-hide_banner", "-loglevel", "error", "-nostdin",
+		"-threads", "1",
 		// Drop corrupt input packets and ignore decode errors so a bad
 		// frame in the source doesn't propagate into the OGG output
 		// (which would fail OGG-page CRC validation downstream).
@@ -112,16 +180,16 @@ func audioFFArgs(input []string, o EncodeOptions) []string {
 		// reader and skips the audio track.
 		"-map", "0:a?",
 		"-vn", "-sn", "-dn",
+		"-threads", "1",
 		"-c:a", "libopus",
 		"-b:a", fmt.Sprintf("%dk", o.AudioBitrateKbps),
 		"-vbr", "on",
-		"-compression_level", "10",
+		"-compression_level", "10", // benchmark 5-8 if chasing PCM parity
 		"-frame_duration", strconv.Itoa(models.OpusFrameDurationMs),
-		// Critical: tell the OGG muxer to flush one page per frame_duration
-		// (microseconds). Default is 1s, which would batch ~50 Opus frames
-		// per OGG page — frame-per-page readers then consume the song at
-		// ~50× real-time.
-		"-page_duration", strconv.Itoa(models.OpusFrameDurationMs*1000),
+		// opusFrameReader splits multi-packet pages by lacing value and times
+		// each packet from its TOC byte, so 100 ms pages cut pipe writes and
+		// Ogg page overhead ~5x vs 20 ms pages with no extra steady-state RAM.
+		"-page_duration", "100000",
 		"-application", "audio",
 		"-mapping_family", "0",
 		"-ar", strconv.Itoa(models.OpusSampleRate),
@@ -209,5 +277,5 @@ func FromFile(path string, opt EncodeOptions) Source {
 func FromURL(url string, opt EncodeOptions) Source {
 	prefix := ffmpegInputPrefix(url)
 	prefix = append(prefix, "-i", url)
-	return &transcodeSource{inputArgs: prefix, path: url, opt: opt}
+	return &transcodeSource{inputArgs: prefix, path: url, opt: opt, isURL: true}
 }

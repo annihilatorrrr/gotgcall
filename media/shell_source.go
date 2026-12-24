@@ -87,7 +87,7 @@ func ensureFFmpegFlags(args []string, track Track) []string {
 	case track.Has(TrackAudio):
 		// Encoder and resampler flags conflict with stream copy.
 		enc := !copiesAudio(args)
-		if enc && !has["-c:a"] && !has["-acodec"] {
+		if enc && !has["-c:a"] && !has["-codec:a"] && !has["-acodec"] {
 			outputInject = append(outputInject, "-c:a", "libopus")
 		}
 		if enc && !has["-application"] {
@@ -97,7 +97,10 @@ func ensureFFmpegFlags(args []string, track Track) []string {
 			outputInject = append(outputInject, "-frame_duration", "20")
 		}
 		if !has["-page_duration"] {
-			outputInject = append(outputInject, "-page_duration", "20000")
+			// opusFrameReader splits multi-packet pages by lacing value and times
+			// each packet from its TOC byte, so 100 ms pages cut pipe writes and
+			// Ogg page overhead ~5x vs 20 ms pages with no extra steady-state RAM.
+			outputInject = append(outputInject, "-page_duration", "100000")
 		}
 		if enc && !has["-mapping_family"] {
 			outputInject = append(outputInject, "-mapping_family", "0")
@@ -161,27 +164,31 @@ func copiesAudio(args []string) bool {
 	return cp
 }
 
+func isRawAudioFmt(f string) bool {
+	switch f {
+	case "s16le", "s16be", "s24le", "s32le", "f32le", "f64le", "u8", "alaw", "mulaw":
+		return true
+	}
+	return false
+}
+
 // validateOutputCodec scans argv for combinations known to produce output
 // the frame readers can't parse, and returns a user-actionable error.
 func validateOutputCodec(args []string, track Track) error {
-	rawAudioFmts := map[string]bool{
-		"s16le": true, "s16be": true, "s24le": true, "s32le": true,
-		"f32le": true, "f64le": true, "u8": true, "alaw": true, "mulaw": true,
-	}
 	for i, a := range args {
 		next := ""
 		if i+1 < len(args) {
 			next = args[i+1]
 		}
 		switch a {
-		case "-acodec", "-c:a":
+		case "-acodec", "-c:a", "-codec:a":
 			if strings.HasPrefix(next, "pcm_") && track.Has(TrackAudio) {
 				return fmt.Errorf("%w: audio output codec %q produces raw PCM; gotgcall expects libopus in OGG. "+
 					"Replace your baseCodec with: -c:a libopus -application audio -frame_duration 20 "+
 					"-b:a 64k -ar 48000 -ac 2 -f ogg pipe:1", models.ErrInvalidParams, next)
 			}
 		case "-f":
-			if rawAudioFmts[next] && track.Has(TrackAudio) {
+			if isRawAudioFmt(next) && track.Has(TrackAudio) {
 				return fmt.Errorf("%w: audio output container %q is raw PCM; gotgcall expects -f ogg with -c:a libopus", models.ErrInvalidParams, next)
 			}
 			if next == "rawvideo" && track.Has(TrackVideo) {
