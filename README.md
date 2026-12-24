@@ -1,3 +1,4 @@
+<a href="https://pkg.go.dev/github.com/annihilatorrrr/gotgcall"><img src="https://github.com/pytgcalls/ntgcalls/blob/master/.github/images/benchmark.svg"></a>
 <h1 align="center">gotgcall</h1>
 
 <p align="center">
@@ -7,7 +8,6 @@
 
 <p align="center">
   <a href="https://pkg.go.dev/github.com/annihilatorrrr/gotgcall"><img src="https://pkg.go.dev/badge/github.com/annihilatorrrr/gotgcall.svg" alt="Go Reference"></a>
-  <a href="https://goreportcard.com/report/github.com/annihilatorrrr/gotgcall"><img src="https://goreportcard.com/badge/github.com/annihilatorrrr/gotgcall" alt="Go Report Card"></a>
   <a href="https://app.deepsource.com/gh/annihilatorrrr/gotgcall/"><img src="https://app.deepsource.com/gh/annihilatorrrr/gotgcall.svg/?label=active+issues&show_trend=true&token=M2OsBAzzJt_7f73N5Co3gz9I" alt="DeepSource"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
   <a href="#why-pure-go"><img src="https://img.shields.io/badge/cgo-disabled-brightgreen" alt="CGO-free"></a>
