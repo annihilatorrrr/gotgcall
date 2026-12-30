@@ -7,7 +7,7 @@ require (
 	github.com/pion/ice/v4 v4.4.11
 	github.com/pion/rtp v1.10.6
 	github.com/pion/srtp/v3 v3.1.3
-	github.com/pion/webrtc/v4 v4.2.30
+	github.com/pion/webrtc/v4 v4.2.31
 )
 
 require (
